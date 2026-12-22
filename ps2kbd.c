@@ -43,7 +43,20 @@ struct ps2kbd {
 };
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
-    return IRQ_NONE;
+    if (flags) {
+        return IRQ_HANDLED;
+    }
+
+    struct ps2kbd *ps2kbd = serio_get_drvdata(serio);
+    struct input_dev *input_dev = ps2kbd->dev;
+    unsigned short keycode = ps2kbd_set1_keycode[data & 0x7F];
+
+    if (keycode != KEY_RESERVED) {
+        input_report_key(input_dev, keycode, !(data & 0x80));
+        input_sync(input_dev);
+    }
+
+    return IRQ_HANDLED;
 }
 
 static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
