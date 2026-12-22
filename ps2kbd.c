@@ -37,19 +37,57 @@ static const unsigned short ps2kbd_set1_keycode[256] = {
              KEY_FORWARD, KEY_BACK, KEY_COMPUTER, KEY_MAIL, KEY_MEDIA
 };
 
+static const unsigned char ps2kbd_pause_set1_seq[] = {
+    0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5
+};
+
 struct ps2kbd {
     struct serio *serio;
     struct input_dev *dev;
+    bool extended;
+    unsigned char pause_pos;
 };
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
+    struct ps2kbd *ps2kbd = serio_get_drvdata(serio);
+
     if (flags) {
+        ps2kbd->extended = false;
+        ps2kbd->pause_pos = 0;
         return IRQ_HANDLED;
     }
 
-    struct ps2kbd *ps2kbd = serio_get_drvdata(serio);
     struct input_dev *input_dev = ps2kbd->dev;
-    unsigned short keycode = ps2kbd_set1_keycode[data & 0x7F];
+
+    if (ps2kbd->pause_pos) {
+        if (data != ps2kbd_pause_set1_seq[ps2kbd->pause_pos]) {
+            ps2kbd->pause_pos = 0;
+        } else if (++ps2kbd->pause_pos == ARRAY_SIZE(ps2kbd_pause_set1_seq)) {
+            ps2kbd->pause_pos = 0;
+
+            input_report_key(input_dev, KEY_PAUSE, 1);
+            input_sync(input_dev);
+            input_report_key(input_dev, KEY_PAUSE, 0);
+            input_sync(input_dev);
+        }
+
+        return IRQ_HANDLED;
+    }
+
+    if (data == 0xE1) {
+        ps2kbd->extended = false;
+        ps2kbd->pause_pos = 1;
+        return IRQ_HANDLED;
+    }
+
+    if (data == 0xE0) {
+        ps2kbd->extended = true;
+        return IRQ_HANDLED;
+    }
+
+    unsigned short keycode = ps2kbd_set1_keycode[(data & 0x7F) | (ps2kbd->extended ? 0x80 : 0)];
+
+    ps2kbd->extended = false;
 
     if (keycode != KEY_RESERVED) {
         input_report_key(input_dev, keycode, !(data & 0x80));
@@ -82,6 +120,8 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
             input_set_capability(input_dev, EV_KEY, ps2kbd_set1_keycode[i]);
         }
     }
+
+    input_set_capability(input_dev, EV_KEY, KEY_PAUSE);
 
     int err = input_register_device(input_dev);
     if (err) {
