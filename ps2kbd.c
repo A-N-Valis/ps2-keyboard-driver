@@ -1,4 +1,5 @@
 #include <linux/array_size.h>
+#include <linux/bitmap.h>
 #include <linux/input.h>
 #include <linux/module.h>
 #include <linux/serio.h>
@@ -50,14 +51,21 @@ struct ps2kbd {
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
     struct ps2kbd *ps2kbd = serio_get_drvdata(serio);
+    struct input_dev *input_dev = ps2kbd->dev;
 
-    if (flags) {
+    if (flags || data == 0xFF) {
         ps2kbd->extended = false;
         ps2kbd->pause_pos = 0;
+
+        unsigned long key;
+        for_each_set_bit(key, input_dev->keybit, KEY_CNT) {
+            input_report_key(input_dev, key, 0);
+        }
+
+        input_sync(input_dev);
+
         return IRQ_HANDLED;
     }
-
-    struct input_dev *input_dev = ps2kbd->dev;
 
     if (ps2kbd->pause_pos) {
         if (data != ps2kbd_pause_set1_seq[ps2kbd->pause_pos]) {
