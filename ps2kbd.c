@@ -1,3 +1,4 @@
+#include <linux/array_size.h>
 #include <linux/input.h>
 #include <linux/module.h>
 #include <linux/serio.h>
@@ -38,6 +39,7 @@ static const unsigned short ps2kbd_set1_keycode[256] = {
 
 struct ps2kbd {
     struct serio *serio;
+    struct input_dev *dev;
 };
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
@@ -46,16 +48,41 @@ static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, uns
 
 static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
     struct ps2kbd *ps2kbd = kzalloc(sizeof(*ps2kbd), GFP_KERNEL);
-    if (!ps2kbd) {
+    struct input_dev *input_dev = input_allocate_device();
+
+    if (!ps2kbd || !input_dev) {
+        input_free_device(input_dev);
+        kfree(ps2kbd);
         return -ENOMEM;
     }
 
     ps2kbd->serio = serio;
+    ps2kbd->dev = input_dev;
+
+    input_dev->name = "PS/2 keyboard";
+    input_dev->phys = serio->phys;
+    input_dev->id.bustype = BUS_I8042;
+    input_dev->dev.parent = &serio->dev;
+
+    for (int i = 0; i < ARRAY_SIZE(ps2kbd_set1_keycode); i++) {
+        if (ps2kbd_set1_keycode[i] != KEY_RESERVED) {
+            input_set_capability(input_dev, EV_KEY, ps2kbd_set1_keycode[i]);
+        }
+    }
+
+    int err = input_register_device(input_dev);
+    if (err) {
+        input_free_device(input_dev);
+        kfree(ps2kbd);
+        return err;
+    }
+
     serio_set_drvdata(serio, ps2kbd);
 
-    int err = serio_open(serio, drv);
+    err = serio_open(serio, drv);
     if (err) {
         serio_set_drvdata(serio, NULL);
+        input_unregister_device(input_dev);
         kfree(ps2kbd);
         return err;
     }
@@ -68,6 +95,7 @@ static void ps2kbd_disconnect(struct serio *serio) {
     
     serio_close(serio);
     serio_set_drvdata(serio, NULL);
+    input_unregister_device(ps2kbd->dev);
     kfree(ps2kbd);
 }
 
