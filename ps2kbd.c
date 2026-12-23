@@ -1,6 +1,8 @@
 #include <linux/array_size.h>
 #include <linux/bitmap.h>
+#include <linux/container_of.h>
 #include <linux/input.h>
+#include <linux/libps2.h>
 #include <linux/module.h>
 #include <linux/serio.h>
 #include <linux/slab.h>
@@ -43,14 +45,16 @@ static const unsigned char ps2kbd_pause_set1_seq[] = {
 };
 
 struct ps2kbd {
-    struct serio *serio;
+    struct ps2dev ps2dev;
     struct input_dev *dev;
     bool extended;
     unsigned char pause_pos;
 };
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
-    struct ps2kbd *ps2kbd = serio_get_drvdata(serio);
+    struct ps2dev *ps2dev = serio_get_drvdata(serio);
+    struct ps2kbd *ps2kbd = container_of_const(ps2dev, struct ps2kbd, ps2dev);
+
     struct input_dev *input_dev = ps2kbd->dev;
 
     if (flags || data == 0xFF) {
@@ -105,6 +109,19 @@ static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, uns
     return IRQ_HANDLED;
 }
 
+static enum ps2_disposition ps2kbd_pre_receive(struct ps2dev *ps2dev, unsigned char data, unsigned int flags) {
+    if (flags) {
+        ps2kbd_interrupt(ps2dev->serio, data, flags);
+        return PS2_ERROR;
+    }
+
+    return PS2_PROCESS;
+}
+
+static void ps2kbd_receive(struct ps2dev *ps2dev, unsigned char data) {
+    ps2kbd_interrupt(ps2dev->serio, data, 0);
+}
+
 static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
     struct ps2kbd *ps2kbd = kzalloc(sizeof(*ps2kbd), GFP_KERNEL);
     struct input_dev *input_dev = input_allocate_device();
@@ -115,7 +132,6 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
         return -ENOMEM;
     }
 
-    ps2kbd->serio = serio;
     ps2kbd->dev = input_dev;
 
     input_dev->name = "PS/2 keyboard";
@@ -138,7 +154,7 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
         return err;
     }
 
-    serio_set_drvdata(serio, ps2kbd);
+    ps2_init(&ps2kbd->ps2dev, serio, ps2kbd_pre_receive, ps2kbd_receive);
 
     err = serio_open(serio, drv);
     if (err) {
@@ -152,7 +168,8 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
 }
 
 static void ps2kbd_disconnect(struct serio *serio) {
-    struct ps2kbd *ps2kbd = serio_get_drvdata(serio);
+    struct ps2dev *ps2dev = serio_get_drvdata(serio);
+    struct ps2kbd *ps2kbd = container_of_const(ps2dev, struct ps2kbd, ps2dev);
     
     serio_close(serio);
     serio_set_drvdata(serio, NULL);
@@ -179,7 +196,7 @@ static struct serio_driver ps2kbd_drv = {
     .description = DRIVER_DESC,
     .id_table = ps2kbd_serio_ids,
     .manual_bind = true,
-    .interrupt = ps2kbd_interrupt,
+    .interrupt = ps2_interrupt,
     .connect = ps2kbd_connect,
     .disconnect = ps2kbd_disconnect
 };
