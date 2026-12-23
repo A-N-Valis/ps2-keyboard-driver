@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/serio.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #define DRIVER_DESC "PS/2 keyboard driver"
 
@@ -49,6 +50,7 @@ struct ps2kbd {
     struct input_dev *dev;
     bool extended;
     unsigned char pause_pos;
+    struct work_struct led_work;
 };
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
@@ -122,6 +124,32 @@ static void ps2kbd_receive(struct ps2dev *ps2dev, unsigned char data) {
     ps2kbd_interrupt(ps2dev->serio, data, 0);
 }
 
+static void ps2kbd_led_work(struct work_struct *work) {
+    struct ps2kbd *ps2kbd = container_of_const(work, struct ps2kbd, led_work);
+    struct input_dev *input_dev = ps2kbd->dev;
+
+    unsigned char leds = (test_bit(LED_SCROLLL, input_dev->led) ? 0x01 : 0) |
+                         (test_bit(LED_NUML, input_dev->led) ? 0x02 : 0) |
+                         (test_bit(LED_CAPSL, input_dev->led) ? 0x04 : 0);
+    
+    int err = ps2_command(&ps2kbd->ps2dev, &leds, 0x10ED);
+    if (err) {
+        dev_warn(&input_dev->dev, "Failed to update keyboard LED: %d\n", err);
+    }
+}
+
+static int ps2kbd_event(struct input_dev *input_dev, unsigned int type, unsigned int code, int value) {
+    struct ps2kbd *ps2kbd = input_get_drvdata(input_dev);
+
+    if (type !=  EV_LED) {
+        return -EINVAL;
+    }
+
+    schedule_work(&ps2kbd->led_work);
+
+    return 0;
+}
+
 static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
     struct ps2kbd *ps2kbd = kzalloc(sizeof(*ps2kbd), GFP_KERNEL);
     struct input_dev *input_dev = input_allocate_device();
@@ -147,6 +175,18 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
 
     input_set_capability(input_dev, EV_KEY, KEY_PAUSE);
 
+    if (serio->write) {
+        INIT_WORK(&ps2kbd->led_work, ps2kbd_led_work);
+        disable_work(&ps2kbd->led_work);
+
+        input_set_drvdata(input_dev, ps2kbd);
+        input_dev->event = ps2kbd_event;
+
+        input_set_capability(input_dev, EV_LED, LED_SCROLLL);
+        input_set_capability(input_dev, EV_LED, LED_NUML);
+        input_set_capability(input_dev, EV_LED, LED_CAPSL);
+    }
+
     int err = input_register_device(input_dev);
     if (err) {
         input_free_device(input_dev);
@@ -164,6 +204,16 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
         return err;
     }
 
+    if (serio->write) {
+        err = ps2_command(&ps2kbd->ps2dev, NULL, 0xF4);
+        if (err) {
+            dev_warn(&serio->dev, "Failed to enable keyboard scanning: %d\n", err);
+        }
+
+        enable_work(&ps2kbd->led_work);
+        schedule_work(&ps2kbd->led_work);
+    }
+
     return 0;
 }
 
@@ -171,6 +221,10 @@ static void ps2kbd_disconnect(struct serio *serio) {
     struct ps2dev *ps2dev = serio_get_drvdata(serio);
     struct ps2kbd *ps2kbd = container_of_const(ps2dev, struct ps2kbd, ps2dev);
     
+    if (serio->write) {
+        disable_work_sync(&ps2kbd->led_work);
+    }
+
     serio_close(serio);
     serio_set_drvdata(serio, NULL);
     input_unregister_device(ps2kbd->dev);
