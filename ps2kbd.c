@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/serio.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
 #define DRIVER_DESC "PS/2 keyboard driver"
@@ -51,6 +52,7 @@ struct ps2kbd {
     bool extended;
     unsigned char pause_pos;
     struct work_struct led_work;
+    struct work_struct repeat_work;
 };
 
 static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, unsigned int flags) {
@@ -104,7 +106,13 @@ static irqreturn_t ps2kbd_interrupt(struct serio *serio, unsigned char data, uns
     ps2kbd->extended = false;
 
     if (keycode != KEY_RESERVED) {
-        input_report_key(input_dev, keycode, !(data & 0x80));
+        int value = !(data & 0x80);
+
+        if (value && test_bit(keycode, input_dev->key)) {
+            value = 2;
+        }
+
+        input_event(input_dev, EV_KEY, keycode, value);
         input_sync(input_dev);
     }
 
@@ -138,14 +146,56 @@ static void ps2kbd_led_work(struct work_struct *work) {
     }
 }
 
+static void ps2kbd_repeat_work(struct work_struct *work) {
+    struct ps2kbd *ps2kbd = container_of_const(work, struct ps2kbd, repeat_work);
+    struct input_dev *input_dev = ps2kbd->dev;
+
+    static const unsigned short periods[] = {
+        33, 37, 42, 46, 50, 54, 58, 63,
+        67, 75, 83, 92, 100, 109, 116, 125,
+        133, 149, 167, 182, 200, 217, 232, 250,
+        270, 303, 333, 370, 400, 435, 470, 500
+    };
+
+    static const unsigned short delays[] = {
+        250, 500, 750, 1000
+    };
+
+    unsigned int rate = 0, delay = 0;
+
+    spin_lock_irq(&input_dev->event_lock);
+
+    while (rate < ARRAY_SIZE(periods) - 1 && periods[rate] < input_dev->rep[REP_PERIOD]) {
+        rate++;
+    }
+
+    while (delay < ARRAY_SIZE(delays) - 1 && delays[delay] < input_dev->rep[REP_DELAY]) {
+        delay++;
+    }
+
+    input_dev->rep[REP_PERIOD] = periods[rate];
+    input_dev->rep[REP_DELAY] = delays[delay];
+
+    spin_unlock_irq(&input_dev->event_lock);
+
+    unsigned char param = rate | (delay << 5);
+
+    int err = ps2_command(&ps2kbd->ps2dev, &param, 0x10F3);
+    if (err) {
+        dev_warn(&input_dev->dev, "Failed to set keyboard repeat parameters: %d\n", err);
+    }
+}
+
 static int ps2kbd_event(struct input_dev *input_dev, unsigned int type, unsigned int code, int value) {
     struct ps2kbd *ps2kbd = input_get_drvdata(input_dev);
 
-    if (type !=  EV_LED) {
+    if (type ==  EV_LED) {
+        schedule_work(&ps2kbd->led_work);
+    } else if (type == EV_REP) {
+        schedule_work(&ps2kbd->repeat_work);
+    } else {
         return -EINVAL;
     }
-
-    schedule_work(&ps2kbd->led_work);
 
     return 0;
 }
@@ -178,6 +228,14 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
     if (serio->write) {
         INIT_WORK(&ps2kbd->led_work, ps2kbd_led_work);
         disable_work(&ps2kbd->led_work);
+
+        INIT_WORK(&ps2kbd->repeat_work, ps2kbd_repeat_work);
+        disable_work(&ps2kbd->repeat_work);
+
+        __set_bit(EV_REP, input_dev->evbit);
+
+        input_dev->rep[REP_DELAY] = 250;
+        input_dev->rep[REP_PERIOD] = 33;
 
         input_set_drvdata(input_dev, ps2kbd);
         input_dev->event = ps2kbd_event;
@@ -212,6 +270,9 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
 
         enable_work(&ps2kbd->led_work);
         schedule_work(&ps2kbd->led_work);
+
+        enable_work(&ps2kbd->repeat_work);
+        schedule_work(&ps2kbd->repeat_work);
     }
 
     return 0;
@@ -223,6 +284,7 @@ static void ps2kbd_disconnect(struct serio *serio) {
     
     if (serio->write) {
         disable_work_sync(&ps2kbd->led_work);
+        disable_work_sync(&ps2kbd->repeat_work);
     }
 
     serio_close(serio);
