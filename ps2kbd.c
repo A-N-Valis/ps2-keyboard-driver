@@ -278,6 +278,27 @@ static int ps2kbd_connect(struct serio *serio, struct serio_driver *drv) {
     return 0;
 }
 
+static int ps2kbd_reconnect(struct serio *serio) {
+    struct ps2dev *ps2dev = serio_get_drvdata(serio);
+    struct ps2kbd *ps2kbd = container_of_const(ps2dev, struct ps2kbd, ps2dev);
+
+    serio_pause_rx(serio);
+    ps2kbd->extended = false;
+    ps2kbd->pause_pos = 0;
+    serio_continue_rx(serio);
+
+    input_reset_device(ps2kbd->dev);
+
+    if (serio->write) {
+        int err = ps2_command(ps2dev, NULL, 0xF4);
+        if (err) {
+            return err;
+        }
+    }
+
+    return 0;
+}
+
 static void ps2kbd_disconnect(struct serio *serio) {
     struct ps2dev *ps2dev = serio_get_drvdata(serio);
     struct ps2kbd *ps2kbd = container_of_const(ps2dev, struct ps2kbd, ps2dev);
@@ -314,6 +335,7 @@ static struct serio_driver ps2kbd_drv = {
     .manual_bind = true,
     .interrupt = ps2_interrupt,
     .connect = ps2kbd_connect,
+    .reconnect = ps2kbd_reconnect,
     .disconnect = ps2kbd_disconnect
 };
 
